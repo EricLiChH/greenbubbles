@@ -981,7 +981,14 @@ fn raw_message_from_row(
     let packed_info = sqlite_optional_bytes(row.get_ref(7)?);
     let status = row.get::<_, Option<i64>>(8)?.unwrap_or_default() as i32;
     let compression_type = row.get::<_, Option<i64>>(9)?.map(|value| value as i32);
-    let compressed_content = sqlite_optional_bytes(row.get_ref(10)?);
+    // A zero-length `compress_content` blob is not a substitute for the primary
+    // content. The WCDB decoder treats any present blob as the app-message body,
+    // so an empty blob would project an empty card and hide a real
+    // `message_content` value (see docs/WECHAT_DATABASE_FORMAT.md: an empty
+    // optional `compress_content` blob does not override a real compressed
+    // primary content value).
+    let compressed_content =
+        sqlite_optional_bytes(row.get_ref(10)?).filter(|blob| !blob.is_empty());
     Ok(RawMessage {
         key: MessageKey {
             sort_sequence,

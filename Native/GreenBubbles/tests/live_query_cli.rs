@@ -608,6 +608,144 @@ fn encrypted_cli_reads_directly_and_wrong_key_fails_without_disclosure() {
     assert!(!stderr.contains(&hex::encode([0xCD; 32])));
 }
 
+// Regression test for WeChat 4.2 app cards on current clients: the primary
+// `message_content` blob is a zstd frame (`WCDB_CT_message_content = 4`) while
+// the optional `compress_content` column is present as an empty blob. The
+// empty blob must not win over the real content, or a Link card projects an
+// empty title and description even though the decode state is "complete".
+#[test]
+fn zstd_app_card_ignores_an_empty_secondary_content_blob() {
+    let fixture = Fixture::new(false);
+    let conversation = "gh_synthetic_zstd_card";
+    let card = "<msg><appmsg><title>合成动账提醒</title>\
+                <des>合成储蓄尾号 9876 支出 CNY 1.00</des>\
+                <type>5</type>\
+                <url>https://example.invalid/synthetic-card</url></appmsg></msg>";
+    insert_app_card(
+        &fixture,
+        conversation,
+        101,
+        &zstd::stream::encode_all(card.as_bytes(), 1).unwrap(),
+        4,
+        Some(b""),
+    );
+
+    let page = read_app_card_page(&fixture, conversation, 101);
+    let link = &page["content"]["Link"];
+    assert_eq!(page["contentDecodeState"], "complete");
+    assert_eq!(page["messageType"], 49);
+    assert_eq!(page["messageSubtype"], 5);
+    assert_eq!(link["title"], "合成动账提醒");
+    assert_eq!(link["des"], "合成储蓄尾号 9876 支出 CNY 1.00");
+    assert_eq!(link["url"], "https://example.invalid/synthetic-card");
+    assert_eq!(link["raw_xml"], card);
+
+    // A real secondary blob still takes precedence over the primary content.
+    let secondary = "<msg><appmsg><title>合成次级正文</title>\
+                      <des>合成次级说明</des><type>5</type></appmsg></msg>";
+    insert_app_card(
+        &fixture,
+        conversation,
+        102,
+        b"not the projected body",
+        0,
+        Some(&zstd::stream::encode_all(secondary.as_bytes(), 1).unwrap()),
+    );
+    let page = read_app_card_page(&fixture, conversation, 102);
+    assert_eq!(page["content"]["Link"]["title"], "合成次级正文");
+    assert_eq!(page["content"]["Link"]["raw_xml"], secondary);
+}
+
+fn insert_app_card(
+    fixture: &Fixture,
+    conversation: &str,
+    server_id: i64,
+    content: &[u8],
+    compression_type: i64,
+    compressed_content: Option<&[u8]>,
+) {
+    let session = open_database_for_creation(&fixture.root.join("session/session.db"), false);
+    session
+        .execute(
+            "INSERT OR REPLACE INTO SessionTable(
+                username, sort_timestamp, summary, last_msg_type,
+                last_msg_sender, last_sender_display_name
+             ) VALUES (?1, 1, 'synthetic', 49, 'wxid_sender', 'synthetic') ",
+            params![conversation],
+        )
+        .unwrap();
+    let contact = open_database_for_creation(&fixture.root.join("contact/contact.db"), false);
+    contact
+        .execute(
+            "INSERT OR REPLACE INTO contact(username, alias, remark, nick_name)
+             VALUES (?1, '', 'Synthetic card', '')",
+            params![conversation],
+        )
+        .unwrap();
+    let messages = open_database_for_creation(&fixture.root.join("message/message_0.db"), false);
+    let table = format!("Msg_{:x}", md5::compute(conversation.as_bytes()));
+    messages
+        .execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS [{table}](
+                server_id INTEGER,
+                sort_seq INTEGER,
+                local_type INTEGER,
+                real_sender_id INTEGER,
+                create_time INTEGER,
+                status INTEGER,
+                message_content BLOB,
+                packed_info_data BLOB,
+                WCDB_CT_message_content INTEGER,
+                compress_content BLOB
+             );"
+        ))
+        .unwrap();
+    messages
+        .execute(
+            &format!(
+                "INSERT INTO [{table}](
+                    server_id, sort_seq, local_type, real_sender_id, create_time,
+                    status, message_content, WCDB_CT_message_content, compress_content
+                 ) VALUES (?1, ?2, ?3, 1, 1_700_000_000, 0, ?4, ?5, ?6)"
+            ),
+            params![
+                server_id,
+                server_id,
+                (5_i64 << 32) | 49,
+                content,
+                compression_type,
+                compressed_content,
+            ],
+        )
+        .unwrap();
+}
+
+fn read_app_card_page(fixture: &Fixture, conversation: &str, server_id: i64) -> Value {
+    let output = run(
+        &[
+            "messages",
+            "list",
+            fixture.root.to_str().unwrap(),
+            "--json",
+            "--decrypted",
+            "--conversation",
+            conversation,
+            "--limit",
+            "10",
+        ],
+        None,
+    );
+    assert_success(&output);
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let item = response["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["serverId"] == server_id)
+        .unwrap_or_else(|| panic!("no item for server id {server_id}"));
+    item.clone()
+}
+
 #[test]
 fn default_and_named_profiles_remove_repeated_source_arguments() {
     let fixture = Fixture::new(false);
